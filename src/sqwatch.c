@@ -37,7 +37,8 @@ static void cleanup(int signo) {
   (void)signo;
   // No process may be left waiting for an answer from sqwatch
   perm_shutdown();
-  terminal_take_back();
+  // ^C is a signal again: a second one kills what is left of the run
+  terminal_restore();
   printf(RED "\n+ Exiting SQWatch... \n" RESET);
 
   // Remove this run's cache entries, and the cache directory if this run
@@ -65,6 +66,8 @@ static void cleanup(int signo) {
       if (kill(-g_last_pid, 0) != 0) {
         break;
       }
+      // What the run writes as it ends is shown
+      terminal_relay();
       struct pollfd again = {signal_fd, POLLIN, 0};
       if (waited >= 5000 || poll(&again, 1, 100) > 0) {
         killpg(g_last_pid, SIGKILL);
@@ -75,6 +78,7 @@ static void cleanup(int signo) {
     }
   }
 
+  terminal_take_back();
   free(cache_dir);
   exit(EXIT_SUCCESS);
 }

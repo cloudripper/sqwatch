@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1687,35 +1688,117 @@ static void forget_command_pidfd(void) {
     }
 }
 
-// The terminal: sqwatch hands it to each run, as a shell does to the job it
-// runs in the foreground, so that a command reading its input or setting it
-// up (an editor, `docker run -it`) runs and prints instead of being stopped
-// by SIGTTIN or SIGTTOU. Only when stdin is a terminal and sqwatch was
-// started in its foreground (not with `&`)
-static int terminal_handoff = 0;  // The runs get the terminal
-static int terminal_given = 0;    // The run's process group holds it now
-static int command_interrupted = 0;  // A run that held it ended on SIGINT
+// The terminal. When stdin is a terminal and sqwatch was started in its
+// foreground (not with `&`), each run gets a pseudo-terminal of its own, in a
+// session of its own, as under script(1): a command that reads its input or
+// sets it up (an editor, `docker run -it`) runs and prints instead of being
+// stopped by SIGTTIN or SIGTTOU. While a run lasts, sqwatch keeps the
+// terminal in raw mode and passes the keys typed to the run, and what the run
+// writes to the terminal, all but the interrupt key (^C): that one is
+// sqwatch's, whatever mode the run set its terminal to, and ends sqwatch and
+// the run (see handle_events()). Between runs the terminal is as sqwatch
+// found it
+static int terminal_pty = 0;          // The runs get a pseudo-terminal
 static struct termios terminal_modes;  // As sqwatch found them
+static volatile int pty_master = -1;   // The run's, while it lasts
+static int terminal_raw = 0;           // sqwatch set the terminal raw
+static int pty_closed = 0;             // The run closed it, but runs on
+static int pty_out = -1;               // Where what the run writes there goes
+static int pty_stdout = 0, pty_stderr = 0;  // The run's stdout, stderr are it
+
+// The terminal was resized: so is the run's
+static void terminal_resized(int signo) {
+    (void)signo;
+    int saved = errno;
+    struct winsize ws;
+    if (pty_master >= 0 && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+        ioctl(pty_master, TIOCSWINSZ, &ws);
+    }
+    errno = saved;
+}
 
 void terminal_setup(void) {
-    if (isatty(STDIN_FILENO) && tcgetpgrp(STDIN_FILENO) == getpgrp() &&
-        tcgetattr(STDIN_FILENO, &terminal_modes) == 0) {
-        terminal_handoff = 1;
-        // Taking the terminal back from the background is otherwise stopped
-        // with SIGTTOU, and so is a line written while TOSTOP is set
-        signal(SIGTTOU, SIG_IGN);
+    if (!isatty(STDIN_FILENO) || tcgetpgrp(STDIN_FILENO) != getpgrp() ||
+        tcgetattr(STDIN_FILENO, &terminal_modes) != 0) {
+        return;
+    }
+    // The run's stdout and stderr are the pseudo-terminal where sqwatch's
+    // are a terminal; elsewhere (a pipe, a file) they stay. What the run
+    // writes to the pseudo-terminal is shown on stdout, or on the terminal
+    pty_stdout = isatty(STDOUT_FILENO);
+    pty_stderr = isatty(STDERR_FILENO);
+    pty_out = pty_stdout ? STDOUT_FILENO : open("/dev/tty", O_WRONLY | O_CLOEXEC);
+    if (pty_out < 0) {
+        return;
+    }
+    terminal_pty = 1;
+    // Setting the terminal's modes from the background is otherwise stopped
+    // with SIGTTOU
+    signal(SIGTTOU, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = terminal_resized;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGWINCH, &sa, NULL);
+}
+
+// Put the terminal as sqwatch found it, so that ^C is a signal again
+void terminal_restore(void) {
+    if (terminal_raw) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &terminal_modes);
+        terminal_raw = 0;
     }
 }
 
-// Make sqwatch's process group the foreground one again, with the modes it
-// found, so that ^C reaches sqwatch once the run that held the terminal is
-// over, even if the run was killed with the terminal in raw mode
-void terminal_take_back(void) {
-    if (terminal_given) {
-        tcsetpgrp(STDIN_FILENO, getpgrp());
-        tcsetattr(STDIN_FILENO, TCSANOW, &terminal_modes);
-        terminal_given = 0;
+static void terminal_set_raw(void) {
+    struct termios raw = terminal_modes;
+    raw.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    // Output is left as it is: sqwatch's own lines end in \n
+    terminal_raw = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+}
+
+// Show what the run wrote to its terminal. Returns 1 once nothing can be
+// written there any more: the run and what it started have closed it
+int terminal_relay(void) {
+    char buf[4096];
+    while (pty_master >= 0) {
+        ssize_t n = read(pty_master, buf, sizeof(buf));
+        if (n > 0) {
+            fflush(stdout);
+            for (ssize_t done = 0; done < n;) {
+                ssize_t w = write(pty_out, buf + done, n - done);
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (w <= 0) {
+                    break;  // The output is gone: stop_if_output_closed() says so
+                }
+                done += w;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return n == 0 || errno != EAGAIN;
     }
+    return 1;
+}
+
+// The run is over: show the rest of what it wrote, close its terminal (what
+// it left running there gets SIGHUP, as when a terminal is closed), and put
+// sqwatch's terminal as it was
+void terminal_take_back(void) {
+    if (pty_master >= 0) {
+        terminal_relay();
+        int master = pty_master;
+        pty_master = -1;
+        close(master);
+    }
+    terminal_restore();
 }
 
 static void stop_command(void) {
@@ -1738,6 +1821,7 @@ static void stop_command(void) {
             }
             struct timespec step = {0, 10000000};
             nanosleep(&step, NULL);
+            terminal_relay();
             stop_if_signalled();
         }
         g_last_pid = 0;
@@ -1764,6 +1848,23 @@ static void start_command(const char *command, const char *path, const char *eve
         sigaddset(&block, SIGHUP);
         sigprocmask(SIG_BLOCK, &block, &prev);
 
+        // The run's terminal, made before fork(). started says when the
+        // child has its session: its end closes at exec
+        int master = -1, started[2] = {-1, -1};
+        char slave[64];
+        if (terminal_pty) {
+            master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+            if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 ||
+                ptsname_r(master, slave, sizeof(slave)) != 0 || pipe2(started, O_CLOEXEC) != 0) {
+                fprintf(stderr, RED "+ No pseudo-terminal for the command (%s); it runs without one\n" RESET,
+                        strerror(errno));
+                if (master >= 0) {
+                    close(master);
+                }
+                master = -1;
+            }
+        }
+
         // Nothing sqwatch has buffered may be written by the child as well
         fflush(stdout);
         fflush(stderr);
@@ -1773,6 +1874,11 @@ static void start_command(const char *command, const char *path, const char *eve
             fprintf(stderr, RED "+ Could not start the command: %s; it runs again on the next change\n" RESET,
                     strerror(errno));
             g_last_pid = 0;
+            if (master >= 0) {
+                close(master);
+                close(started[0]);
+                close(started[1]);
+            }
             sigprocmask(SIG_SETMASK, &prev, NULL);
             return;
         }
@@ -1784,13 +1890,40 @@ static void start_command(const char *command, const char *path, const char *eve
             signal(SIGHUP, SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
             sigprocmask(SIG_UNBLOCK, &block, NULL);
-            setpgid(0, 0);  // Create new process group
-            if (terminal_handoff) {
-                // Before SIGTTOU is the default again: this is a background
-                // group until then
-                tcsetpgrp(STDIN_FILENO, getpid());
+            if (master >= 0) {
+                // A session of its own, whose process group is the run's
+                // (its id is the child's, as with setpgid()), and whose
+                // terminal is the new one, with the modes and size of
+                // sqwatch's
+                close(master);
+                close(started[0]);
+                setsid();
+                int fd = open(slave, O_RDWR);
+                if (fd < 0) {
+                    perror("open pseudo-terminal");
+                    exit(EXIT_FAILURE);
+                }
+                ioctl(fd, TIOCSCTTY, 0);
+                struct winsize ws;
+                tcsetattr(fd, TCSANOW, &terminal_modes);
+                if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+                    ioctl(fd, TIOCSWINSZ, &ws);
+                }
+                dup2(fd, STDIN_FILENO);
+                if (pty_stdout) {
+                    dup2(fd, STDOUT_FILENO);
+                }
+                if (pty_stderr) {
+                    dup2(fd, STDERR_FILENO);
+                }
+                if (fd > STDERR_FILENO) {
+                    close(fd);
+                }
+            } else {
+                setpgid(0, 0);  // Create new process group
             }
             signal(SIGTTOU, SIG_DFL);
+            signal(SIGWINCH, SIG_DFL);
             setvbuf(stdout, NULL, _IONBF, 0);
             setvbuf(stderr, NULL, _IONBF, 0);
             setenv("SQWATCH_PATH", path ? path : "", 1);
@@ -1801,12 +1934,23 @@ static void start_command(const char *command, const char *path, const char *eve
             exit(EXIT_FAILURE);
         }
 
-        // Also set the group from the parent so a stop right after the
-        // start cannot miss it; fails harmlessly once the child has exec'd
-        setpgid(g_last_pid, g_last_pid);
-        if (terminal_handoff) {
-            // From the parent as well, so the run never starts without it
-            terminal_given = tcsetpgrp(STDIN_FILENO, g_last_pid) == 0;
+        if (master >= 0) {
+            // Wait for the child's session (setpgid() from here would make
+            // its setsid() fail), so a stop right after the start cannot
+            // miss it: the pipe closes at its exec, or its exit
+            char c;
+            close(started[1]);
+            while (read(started[0], &c, 1) < 0 && errno == EINTR) {
+            }
+            close(started[0]);
+            fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
+            pty_master = master;
+            pty_closed = 0;
+            terminal_set_raw();
+        } else {
+            // Also set the group from the parent so a stop right after the
+            // start cannot miss it; fails harmlessly once the child has exec'd
+            setpgid(g_last_pid, g_last_pid);
         }
         sigprocmask(SIG_SETMASK, &prev, NULL);
         forget_command_pidfd();
@@ -1860,24 +2004,11 @@ static void run_command(event_loop *loop, const char *path, const char *event) {
 }
 
 // Whether the command started last is still running: its first process,
-// the shell, has not exited. Once it has, or it was stopped (^Z), sqwatch
-// takes the terminal back; a run ended by ^C ends sqwatch too, as ^C was
-// meant for both (see handle_events())
+// the shell, has not exited. Once it has, its terminal is closed (see
+// terminal_take_back())
 static int command_running(void) {
-    int status;
-    pid_t ended = g_last_pid > 0 ?
-        waitpid(g_last_pid, &status, WNOHANG | (terminal_given ? WUNTRACED : 0)) : -1;
-    if (ended == 0) {
+    if (g_last_pid > 0 && waitpid(g_last_pid, NULL, WNOHANG) == 0) {
         return 1;
-    }
-    if (ended == g_last_pid && WIFSTOPPED(status)) {
-        terminal_take_back();
-        printf(RED "+ Command stopped; it is restarted on the next change\n" RESET);
-        return 1;
-    }
-    if (ended == g_last_pid && terminal_given && WIFSIGNALED(status) &&
-        WTERMSIG(status) == SIGINT) {
-        command_interrupted = 1;
     }
     terminal_take_back();
     forget_command_pidfd();
@@ -2702,9 +2833,9 @@ int handle_events(int inotify_fd, int signal_fd, sqwatch_config *config) {
         // stdout is polled for an error only: its reader went away. With -p
         // the events the reader thread queued and the end of the command
         // deciding one wake the loop too
-        struct pollfd fds[6] = {{inotify_fd, POLLIN, 0}, {signal_fd, POLLIN, 0},
+        struct pollfd fds[8] = {{inotify_fd, POLLIN, 0}, {signal_fd, POLLIN, 0},
                                 {STDOUT_FILENO, 0, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
-                                {-1, POLLIN, 0}};
+                                {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}};
         if (config->watch_failed != reported_failure) {
             // Part of the tree is not watched: like lost events. The message
             // is shown once (see watch_failed()); each new failure runs the
@@ -2716,8 +2847,12 @@ int handle_events(int inotify_fd, int signal_fd, sqwatch_config *config) {
             flush_command(&loop);
         }
         int timeout = run_due(&loop);
-        // With -w a rerun waits for the command to end: its pidfd says when
-        fds[5].fd = loop.rerun ? command_pidfd : -1;
+        // With -w a rerun waits for the command to end, and a run with a
+        // terminal of its own has it closed then: its pidfd says when
+        fds[5].fd = loop.rerun || pty_master >= 0 ? command_pidfd : -1;
+        // What the run writes to its terminal, and the keys typed for it
+        fds[6].fd = pty_closed ? -1 : pty_master;
+        fds[7].fd = pty_master >= 0 ? STDIN_FILENO : -1;
         if (perm_active()) {
             int perm_timeout = perm_work();
             fds[3].fd = perm_wake_fd();
@@ -2726,19 +2861,11 @@ int handle_events(int inotify_fd, int signal_fd, sqwatch_config *config) {
                 timeout = perm_timeout;
             }
         }
-        // While the run holds the terminal, ^C goes to it, not to sqwatch:
-        // see every 100 ms whether it is over, to take the terminal back
-        if (terminal_given) {
-            if (!command_running() && command_interrupted) {
-                free(loop.command_path);
-                return SIGINT;
-            }
-            if (terminal_given && (timeout < 0 || timeout > 100)) {
-                timeout = 100;
-            }
+        if (pty_master >= 0 && command_pidfd < 0 && (timeout < 0 || timeout > 100)) {
+            timeout = 100;  // No pidfd: look every 100 ms whether the run is over
         }
         stop_if_output_closed();
-        if (poll(fds, 6, timeout) == -1) {
+        if (poll(fds, 8, timeout) == -1) {
             if (errno == EINTR) {
                 continue;
             }
@@ -2755,6 +2882,33 @@ int handle_events(int inotify_fd, int signal_fd, sqwatch_config *config) {
         }
         if (fds[2].revents & (POLLERR | POLLHUP)) {
             stop_if_output_closed();
+        }
+        if (fds[7].revents & POLLIN) {
+            // Keys typed for the run, but ^C: it ends sqwatch, with the run
+            // (see cleanup()), as SIGINT would
+            char keys[256];
+            ssize_t n = read(STDIN_FILENO, keys, sizeof(keys));
+            cc_t intr = terminal_modes.c_cc[VINTR];
+            if (n > 0 && intr != _POSIX_VDISABLE && memchr(keys, intr, n)) {
+                free(loop.command_path);
+                return SIGINT;
+            }
+            if (n > 0 && pty_master >= 0 && write(pty_master, keys, n) < 0) {
+                // The run is not reading: the keys are dropped
+            }
+        } else if (fds[7].revents & (POLLHUP | POLLERR)) {
+            free(loop.command_path);
+            return SIGHUP;  // The terminal is gone
+        }
+        if (fds[6].revents & (POLLIN | POLLHUP | POLLERR)) {
+            // Closed: once the run is over, its terminal goes; until then
+            // it is no longer read
+            if (terminal_relay() && command_running()) {
+                pty_closed = 1;
+            }
+        }
+        if (fds[5].revents & POLLIN) {
+            command_running();  // Closes the run's terminal once it is over
         }
         if (!(fds[0].revents & POLLIN)) {
             continue;

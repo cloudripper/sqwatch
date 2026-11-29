@@ -158,6 +158,8 @@ void stop_if_signalled(void);
 void stop_if_output_closed(void);
 void terminal_setup(void);
 void terminal_take_back(void);
+void terminal_restore(void);
+int terminal_relay(void);
 const char *printable(const char *path, char *buf, size_t size);
 const char *shown_name(const char *name);
 const char *shown_text(const char *text);

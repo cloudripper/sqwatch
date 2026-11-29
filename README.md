@@ -96,7 +96,9 @@ Command:
 
 sqwatch writes its output a line at a time, whether to a terminal, a pipe or a file, and flushes it before it starts the command, so that its lines and the command's stay in order and none is written twice.
 
-When sqwatch runs in the foreground of a terminal, each run of the command gets that terminal, as a shell's foreground job does: interactive commands such as `docker run -it` or an editor read input and print instead of being stopped. While a run holds it, ^C goes to the run; a run ended by ^C ends sqwatch too. Once the run exits or is stopped, sqwatch takes the terminal back with the modes it found.
+When sqwatch runs in the foreground of a terminal, each run of the command gets a terminal of its own (a pseudo-terminal, as under `script`), so interactive commands such as `docker run -it` or an editor read input and print instead of being stopped. sqwatch passes the keys you type to the run, and the window size, except ^C: one ^C always stops sqwatch and the whole run (the stop signal of `-s` to every process of it, and `KILL` 5 s later or at a second ^C), whatever mode the run set its terminal to. Nothing after the interrupted part of the command runs. The run's stdout and stderr are that terminal when sqwatch's are a terminal, and are left as they are otherwise (a pipe, a file). Between runs, and when sqwatch exits, the terminal is as sqwatch found it.
+
+With `docker run -it`, `-s INT` lets the program in the container handle the stop as it would a ^C (Python raises `KeyboardInterrupt`): a program that runs as PID 1 in a container ignores `TERM` unless it handles it, and is then killed 5 s later.
 
 Intercept (fanotify; needs the `CAP_SYS_ADMIN` capability, that is, root):
 - `-p EVENTS`: Hold each `open`, `access` (read) or `exec` of the watched files, separated by commas (repeatable; the lists add up), until the command (`-c`, required) decides: exit status 0 allows it, any other status denies it, and the opener gets `EPERM`. This is a gate, and it fails closed: an access the command does not allow in time, or that cannot be put to it, is denied (see `-T`).
